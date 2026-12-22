@@ -75,9 +75,15 @@ tar -xzf "voxsecurity-tui-$v-x86_64-linux.tar.gz"
 sudo install -m 0755 "voxsecurity-tui-$v-x86_64-linux/voxsecurity-tui" /usr/local/bin/
 ```
 
+Los paquetes publicados después de la v1.0.2 llevan una procedencia firmada, que se comprueba con el CLI de GitHub:
+
+```sh
+gh attestation verify "voxsecurity-tui-$v-x86_64-linux.tar.gz" --repo savagz/vox-security-tui
+```
+
 ### Desde el código fuente
 
-Requiere un toolchain de Rust con soporte para la edición 2024.
+Requiere Rust 1.95 o posterior.
 
 ```sh
 git clone https://github.com/savagz/vox-security-tui
@@ -152,7 +158,7 @@ Ver [`config/voxsecurity.example.toml`](config/voxsecurity.example.toml).
 
 ## Logs
 
-Los logs se escriben en un archivo diario `voxsecurity-tui.log.<AAAA-MM-DD>` en el directorio de datos del usuario (`~/.local/share/voxsecurity-tui/` en Linux), nunca a la terminal. Se registran el inicio y fin de sesión (versión, usuario), cada corrida con su herramienta, objetivo, comando, si es destructiva, código de salida, duración y timeout, las instalaciones de paquetes y los errores al leer o guardar la configuración. El nivel por defecto es `info`; cambialo con `RUST_LOG`:
+Los logs se escriben en un archivo diario `voxsecurity-tui.log.<AAAA-MM-DD>` en el directorio de datos del usuario (`~/.local/share/voxsecurity-tui/` en Linux), nunca a la terminal. Se conservan los últimos 7 archivos diarios y el directorio sólo lo lee su dueño; si necesitás guardar el registro de una auditoría por más tiempo, copialo a otro lado. Se registran el inicio y fin de sesión (versión, usuario), cada corrida con su herramienta, objetivo, comando, si es destructiva, código de salida, duración y timeout, las instalaciones de paquetes y los errores al leer o guardar la configuración. El nivel por defecto es `info`; cambialo con `RUST_LOG`:
 
 ```sh
 RUST_LOG=debug cargo run
@@ -171,6 +177,7 @@ cargo clippy
 src/
   main.rs        Punto de entrada, loop de eventos, despacho de acciones
   app.rs         Estado de la aplicación y manejo de teclas
+  clock.rs       Hora local
   config.rs      Carga y guardado de configuración
   deps.rs        Chequeos del sistema (gestor de paquetes, privilegios)
   event.rs       Eventos de la aplicación

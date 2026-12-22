@@ -15,7 +15,7 @@ pub fn spawn(env: Env, config_rx: watch::Receiver<Config>, tx: mpsc::Sender<AppE
         loop {
             refresh(env, &tx).await;
 
-            let interval_secs = config_rx.borrow().poll.refresh_secs.max(1);
+            let interval_secs = config_rx.borrow().poll.refresh_secs;
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
                 _ = config_rx.changed() => {}

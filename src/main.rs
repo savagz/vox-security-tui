@@ -1,4 +1,5 @@
 mod app;
+mod clock;
 mod config;
 mod deps;
 mod event;
@@ -12,6 +13,8 @@ mod theme;
 mod tools;
 mod ui;
 
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use app::{App, PendingAction, Reload};
@@ -26,6 +29,10 @@ use theme::{Status, Theme};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tools::Env;
+
+/// Hay una instalación usando la terminal. Ahí Ctrl+C llega como SIGINT a todo
+/// el grupo de procesos: debe cancelar ese comando, no cerrar la TUI.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 const USAGE: &str = "voxsecurity-tui: TUI de auditoría de seguridad (uso autorizado)
 
@@ -63,7 +70,13 @@ async fn main() -> Result<()> {
 
     let mut terminal = ratatui::init();
     let result = run(&mut terminal).await;
-    ratatui::restore();
+    // Si la terminal ya se cerró no hay nada que restaurar, y tanto
+    // `ratatui::restore` como el `Drop` de `Terminal` lo avisan con `eprintln!`,
+    // que sin stderr hace panic y termina el proceso con SIGABRT.
+    if let Err(e) = ratatui::try_restore() {
+        tracing::warn!(error = %e, "no se pudo restaurar la terminal");
+        std::mem::forget(terminal);
+    }
     result
 }
 
@@ -120,7 +133,7 @@ impl Input {
 
     fn start(&mut self) {
         if self.handle.is_none() {
-            self.handle = Some(spawn_input_task(self.tx.clone()));
+            self.handle = Some(tokio::spawn(forward_input(EventStream::new(), self.tx.clone())));
         }
     }
 
@@ -128,6 +141,14 @@ impl Input {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+
+    /// Pide salir sin bloquear el bucle principal, que es quien vacía el canal.
+    fn request_shutdown(&self) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(AppEvent::Shutdown).await;
+        });
     }
 }
 
@@ -247,9 +268,14 @@ fn run_install(
     lang: Lang,
 ) -> String {
     input.stop();
-    ratatui::restore();
+    if let Err(e) = ratatui::try_restore() {
+        tracing::warn!(error = %e, "no se pudo restaurar la terminal");
+    }
+    INSTALLING.store(true, Ordering::SeqCst);
 
-    println!("\n>> {}\n", tools::command_line(command));
+    // `println!` haría panic si la terminal se cerró.
+    let mut out = std::io::stdout();
+    let _ = writeln!(out, "\n>> {}\n", tools::command_line(command));
     tracing::info!(command = %tools::command_line(command), "instalación iniciada");
     let outcome = tools::run_install(command);
     match &outcome {
@@ -257,15 +283,24 @@ fn run_install(
         Err(e) => tracing::error!(error = %e, "no se pudo ejecutar la instalación"),
     }
 
-    println!("\n{}", i18n::t(lang, Key::MainPressEnterToReturn));
+    let _ = writeln!(out, "\n{}", i18n::t(lang, Key::MainPressEnterToReturn));
     let mut discard = String::new();
     let _ = std::io::stdin().read_line(&mut discard);
 
-    *terminal = ratatui::init();
-    // El comando pudo haber scrolleado la pantalla primaria: forzamos un
-    // repintado completo del buffer nuevo, si no el tablero queda en blanco.
-    let _ = terminal.clear();
-    input.start();
+    INSTALLING.store(false, Ordering::SeqCst);
+    match ratatui::try_init() {
+        Ok(fresh) => {
+            *terminal = fresh;
+            // El comando pudo haber scrolleado la pantalla primaria: forzamos un
+            // repintado completo del buffer nuevo, si no el tablero queda en blanco.
+            let _ = terminal.clear();
+            input.start();
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "no se pudo recuperar la terminal, se cierra la TUI");
+            input.request_shutdown();
+        }
+    }
 
     match outcome {
         Ok(true) => i18n::t(lang, Key::MainFixDone).to_string(),
@@ -274,17 +309,32 @@ fn run_install(
     }
 }
 
-fn spawn_input_task(tx: mpsc::Sender<AppEvent>) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut stream = EventStream::new();
-        while let Some(Ok(evt)) = stream.next().await {
-            if let Event::Key(key) = evt
-                && tx.send(AppEvent::Key(key)).await.is_err()
-            {
+/// Reenvía las teclas al bucle principal. Si la terminal deja de entregar
+/// eventos (error de lectura o fin del stream) se pide salir: sin teclado la
+/// TUI no se podría cerrar ni con `q`.
+async fn forward_input<S>(mut stream: S, tx: mpsc::Sender<AppEvent>)
+where
+    S: futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+{
+    loop {
+        match stream.next().await {
+            Some(Ok(Event::Key(key))) => {
+                if tx.send(AppEvent::Key(key)).await.is_err() {
+                    return;
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "no se pudo leer el teclado, se cierra la TUI");
+                break;
+            }
+            None => {
+                tracing::warn!("la terminal dejó de enviar eventos, se cierra la TUI");
                 break;
             }
         }
-    })
+    }
+    let _ = tx.send(AppEvent::Shutdown).await;
 }
 
 fn spawn_tick_task(tx: mpsc::Sender<AppEvent>, tick_rate: Duration) {
@@ -299,16 +349,48 @@ fn spawn_tick_task(tx: mpsc::Sender<AppEvent>, tick_rate: Duration) {
     });
 }
 
-/// SIGTERM no llega como KeyEvent de crossterm: sin este handler el proceso
-/// muere antes de restaurar la terminal.
+/// SIGTERM, SIGHUP y SIGINT por `kill` no llegan como teclas: sin esto el
+/// proceso muere sin restaurar la terminal ni cortar la corrida en curso.
 fn spawn_signal_task(tx: mpsc::Sender<AppEvent>) {
+    use tokio::signal::unix::{SignalKind, signal};
     tokio::spawn(async move {
-        let mut sigterm =
-            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-                Ok(s) => s,
-                Err(_) => return,
-            };
-        sigterm.recv().await;
+        let (Ok(mut term), Ok(mut hup), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            return;
+        };
+        loop {
+            tokio::select! {
+                _ = term.recv() => break,
+                _ = hup.recv() => break,
+                _ = int.recv() => if !INSTALLING.load(Ordering::SeqCst) { break },
+            }
+        }
         let _ = tx.send(AppEvent::Shutdown).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    #[tokio::test]
+    async fn pide_salir_si_la_terminal_deja_de_entregar_eventos() {
+        let events = vec![
+            Ok(Event::Key(KeyEvent::from(KeyCode::Char('a')))),
+            Err(std::io::Error::other("terminal cerrada")),
+        ];
+        let (tx, mut rx) = mpsc::channel(8);
+        forward_input(futures_util::stream::iter(events), tx).await;
+        assert!(matches!(rx.recv().await, Some(AppEvent::Key(_))));
+        assert!(matches!(rx.recv().await, Some(AppEvent::Shutdown)));
+        assert!(rx.recv().await.is_none());
+
+        let (tx, mut rx) = mpsc::channel(8);
+        forward_input(futures_util::stream::iter(Vec::<std::io::Result<Event>>::new()), tx).await;
+        assert!(matches!(rx.recv().await, Some(AppEvent::Shutdown)));
+    }
 }

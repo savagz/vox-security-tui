@@ -43,7 +43,29 @@ impl Default for UiConfig {
     }
 }
 
+/// Tope del intervalo de refresco, en segundos.
+const MAX_SECS: u64 = 3600;
+
+/// Tope del timeout de comandos, en segundos (un día): un escaneo o una corrida
+/// de contraseñas puede durar legítimamente más que `MAX_SECS`.
+const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// Mínimo de `tick_rate_ms`: `tokio::time::interval` hace panic con período 0 y
+/// un valor muy bajo redibuja sin parar.
+const MIN_TICK_MS: u64 = 50;
+
+/// Tope de `tick_rate_ms`: el tick anima el tablero y refresca el reloj.
+const MAX_TICK_MS: u64 = MAX_SECS * 1000;
+
 impl Config {
+    /// Acota los valores que vienen de un archivo escrito a mano.
+    fn sanitized(mut self) -> Self {
+        self.poll.refresh_secs = self.poll.refresh_secs.clamp(1, MAX_SECS);
+        self.ui.command_timeout_secs = self.ui.command_timeout_secs.clamp(1, MAX_TIMEOUT_SECS);
+        self.ui.tick_rate_ms = self.ui.tick_rate_ms.clamp(MIN_TICK_MS, MAX_TICK_MS);
+        self
+    }
+
     /// `Ok(None)` significa "no hay config en ningún lado": se usan los valores
     /// por defecto sin correr ningún asistente.
     pub fn load() -> Result<Option<Self>> {
@@ -54,7 +76,7 @@ impl Config {
             .wrap_err_with(|| format!("no se pudo leer la config en {}", path.display()))?;
         let config: Config = toml::from_str(&raw)
             .wrap_err_with(|| format!("config inválida en {}", path.display()))?;
-        Ok(Some(config))
+        Ok(Some(config.sanitized()))
     }
 
     pub fn save(&self) -> Result<PathBuf> {
@@ -214,26 +236,30 @@ impl ConfigForm {
 
     fn save(&mut self) -> ConfigOutcome {
         let lang = self.language;
-        let parse = |s: &str, label: &str| -> Result<u64, String> {
+        let parse = |s: &str, label: &str, max: u64| -> Result<u64, String> {
             s.parse::<u64>()
                 .map_err(|_| i18n::t(lang, Key::ConfigErrInvalidTemplate).replacen("{}", label, 1))
                 .and_then(|v| {
                     if v == 0 {
                         Err(i18n::t(lang, Key::ConfigErrZeroTemplate).replacen("{}", label, 1))
+                    } else if v > max {
+                        Err(i18n::t(lang, Key::ConfigErrTooLargeTemplate)
+                            .replacen("{}", label, 1)
+                            .replacen("{}", &max.to_string(), 1))
                     } else {
                         Ok(v)
                     }
                 })
         };
 
-        let refresh = match parse(&self.refresh_secs, ConfigField::RefreshSecs.label(lang)) {
+        let refresh = match parse(&self.refresh_secs, ConfigField::RefreshSecs.label(lang), MAX_SECS) {
             Ok(v) => v,
             Err(e) => {
                 self.error = Some(e);
                 return ConfigOutcome::None;
             }
         };
-        let timeout = match parse(&self.timeout_secs, ConfigField::TimeoutSecs.label(lang)) {
+        let timeout = match parse(&self.timeout_secs, ConfigField::TimeoutSecs.label(lang), MAX_TIMEOUT_SECS) {
             Ok(v) => v,
             Err(e) => {
                 self.error = Some(e);
@@ -250,5 +276,38 @@ impl ConfigForm {
             },
         };
         ConfigOutcome::Save(Box::new(config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    fn cargar(valor: &str) -> Config {
+        let raw = format!("[poll]\nrefresh_secs = {valor}\n\n[ui]\ntick_rate_ms = {valor}\ncommand_timeout_secs = {valor}\n");
+        toml::from_str::<Config>(&raw).unwrap().sanitized()
+    }
+
+    #[test]
+    fn acota_valores_absurdos_al_cargar() {
+        let c = cargar("0");
+        assert_eq!((c.poll.refresh_secs, c.ui.command_timeout_secs, c.ui.tick_rate_ms), (1, 1, MIN_TICK_MS));
+        let c = cargar("9223372036854775807");
+        assert_eq!((c.poll.refresh_secs, c.ui.command_timeout_secs, c.ui.tick_rate_ms), (MAX_SECS, MAX_TIMEOUT_SECS, MAX_TICK_MS));
+        let c = cargar("120");
+        assert_eq!((c.poll.refresh_secs, c.ui.command_timeout_secs, c.ui.tick_rate_ms), (120, 120, 120));
+    }
+
+    #[test]
+    fn el_formulario_rechaza_valores_fuera_de_rango() {
+        for (refresh, timeout, ok) in [("10", "7200", true), ("0", "120", false), ("3601", "120", false), ("10", "86401", false)] {
+            let mut form = ConfigForm::new(&Config::default());
+            form.refresh_secs = refresh.into();
+            form.timeout_secs = timeout.into();
+            let saved = matches!(form.on_key(KeyEvent::from(KeyCode::Enter)), ConfigOutcome::Save(_));
+            assert_eq!(saved, ok, "{refresh} {timeout}");
+            assert_eq!(form.error.is_none(), ok);
+        }
     }
 }

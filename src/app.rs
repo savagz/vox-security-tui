@@ -1,8 +1,9 @@
-use chrono::Local;
+use jiff::Timestamp;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use tokio::sync::watch;
 
 use crate::config::{Config, ConfigForm, ConfigOutcome};
+use crate::clock;
 use crate::event::AppEvent;
 use crate::i18n::{self, Key, Lang};
 use crate::keys::{self, AppAction};
@@ -553,7 +554,7 @@ impl App {
                 id: run_id,
                 tool_name: tool.name.to_string(),
                 command,
-                started: Local::now().format("%H:%M:%S").to_string(),
+                started: clock::local(Timestamp::now(), "%H:%M:%S"),
                 status: RunStatus::Running,
                 output: Vec::new(),
                 output_bytes: 0,
