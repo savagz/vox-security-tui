@@ -24,9 +24,6 @@ jiff = "1.1"
 sysinfo = "0.39"
 libc = "0.2"
 
-[dev-dependencies]
-pretty_assertions = "1"
-
 [profile.release]
 lto = true
 codegen-units = 1
