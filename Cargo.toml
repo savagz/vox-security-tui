@@ -1,6 +1,6 @@
 [package]
 name = "voxsecurity-tui"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2024"
 # Lo exige sysinfo 0.39.
 rust-version = "1.95"
