@@ -1,4 +1,4 @@
-use chrono::Local;
+use jiff::Timestamp;
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -7,6 +7,7 @@ use ratatui::{
 };
 
 use crate::app::App;
+use crate::clock;
 use crate::i18n::{self, Key};
 use crate::theme::{Status, glyph};
 use crate::tools;
@@ -45,7 +46,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App) {
             theme.style_for(mode_status),
         ),
         Span::styled(format!("{installed}/{total}  "), theme.style_for(Status::Ok)),
-        Span::styled(Local::now().format("%H:%M:%S").to_string(), theme.readout_style()),
+        Span::styled(clock::local(Timestamp::now(), "%H:%M:%S"), theme.readout_style()),
     ]);
     frame.render_widget(Paragraph::new(pilots).alignment(Alignment::Right), cols[1]);
 }
